@@ -642,6 +642,20 @@ async fn stage_branch(app: &AppHandle, repo: &str, commit: &str, staging: &Path)
     Ok(())
 }
 
+fn preserve_session_key(current: &Path, staging: &Path) -> std::io::Result<()> {
+    let source = current.join("Resources").join("session.key");
+    let target = staging.join("Resources").join("session.key");
+    match fs::metadata(&source) {
+        Ok(_) => {
+            fs::create_dir_all(staging.join("Resources"))?;
+            fs::copy(source, target)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 async fn install_server(app: &AppHandle, m: &Manager, release: Option<&Release>, branch: Option<(&str, &str)>) -> Result<bool, String> {
     let mut settings = load_settings();
     let v = match branch {
@@ -672,13 +686,24 @@ async fn install_server(app: &AppHandle, m: &Manager, release: Option<&Release>,
         return Err("El paquete del servidor no contiene Griffin.exe. No se cambió nada.".into());
     }
 
+    let current = p("server").join("current");
+    let previous = p("server").join("previous");
     let was_running = server_running(m);
     stop_server_inner(m);
     progress(app, "update", 0.0, "Respaldando la base de datos…");
-    backup_database()?;
+    // Keep cached logins valid. Stage the key after stopping Griffin and before replacing its files.
+    let prepared = preserve_session_key(&current, &staging)
+        .map_err(|err| format!("No se pudo conservar la clave de sesión del servidor: {err}"))
+        .and_then(|()| backup_database().map(|_| ()));
+    if let Err(err) = prepared {
+        if was_running {
+            if let Err(start_error) = start_server_inner(app, m).await {
+                return Err(format!("{err} No se pudo reiniciar la versión instalada: {start_error}"));
+            }
+        }
+        return Err(err);
+    }
 
-    let current = p("server").join("current");
-    let previous = p("server").join("previous");
     // Keep the server's own logs across versions.
     let old_logs = current.join("logs");
     let _ = fs::remove_dir_all(&previous);
@@ -1031,8 +1056,8 @@ pub fn manager_saved_token() -> Result<Option<String>, String> {
 }
 
 #[cfg(test)]
-mod clean_host_tests {
-    use super::clean_host;
+mod tests {
+    use super::{clean_host, fs, preserve_session_key};
     #[test]
     fn strips_scheme_port_and_path() {
         assert_eq!(clean_host("https://127.0.0.1"), "127.0.0.1");
@@ -1040,5 +1065,32 @@ mod clean_host_tests {
         assert_eq!(clean_host("192.168.1.5"), "192.168.1.5");
         assert_eq!(clean_host("example.com:443"), "example.com");
         assert_eq!(clean_host(""), super::loopback());
+    }
+
+    #[test]
+    fn preserves_the_installed_key_when_staging_an_update() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("griffin-session-update-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| {
+            let current = dir.join("current");
+            let staging = dir.join("staging");
+            let installed_key = current.join("Resources/session.key");
+            let staged_key = staging.join("Resources/session.key");
+
+            preserve_session_key(&current, &staging)?;
+            assert!(!staged_key.exists());
+            fs::create_dir_all(current.join("Resources"))?;
+            fs::write(&installed_key, b"test installed key")?;
+            preserve_session_key(&current, &staging)?;
+            assert_eq!(fs::read(&staged_key)?, b"test installed key");
+
+            fs::write(&staged_key, b"test staged key")?;
+            preserve_session_key(&current, &staging)?;
+            assert_eq!(fs::read(&staged_key)?, b"test installed key");
+            assert_eq!(fs::read(&installed_key)?, b"test installed key");
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
     }
 }
