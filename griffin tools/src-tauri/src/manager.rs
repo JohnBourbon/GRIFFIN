@@ -52,6 +52,8 @@ const APP_EXE: &str = "Griffin-GM-Tools.exe";
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub server_version: Option<String>,
+    pub server_repository: Option<String>,
+    pub server_branch: Option<String>,
     pub patcher_version: Option<String>,
     pub game_dir: Option<String>,
     #[serde(default = "yes")]
@@ -553,22 +555,119 @@ fn stop_server_inner(m: &Manager) {
 // Install / update
 // ----------------------------------------------------------------------------------------------
 
-async fn install_server(app: &AppHandle, m: &Manager, rel: &Release) -> Result<bool, String> {
+fn repository_path(raw: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(e)?;
+    let path = url.path().trim_matches('/').trim_end_matches(".git");
+    if url.scheme() != "https" || url.host_str() != Some("github.com") ||
+        url.port().is_some() || url.query().is_some() || url.fragment().is_some() ||
+        !url.username().is_empty() || url.password().is_some() ||
+        path.split('/').count() != 2 || path.split('/').any(|part| part.is_empty()
+            || !part.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+    {
+        return Err("Enter a GitHub repository URL (https://github.com/owner/repository).".into());
+    }
+    Ok(path.into())
+}
+
+async fn branch_commit(repo: &str, branch: &str) -> Result<String, String> {
+    if branch.trim().is_empty() {
+        return Err("Enter a branch name.".into());
+    }
+    let mut url = reqwest::Url::parse(&format!("https://api.github.com/repos/{repo}/branches/")).map_err(e)?;
+    url.path_segments_mut().map_err(|_| "Invalid GitHub URL")?.pop_if_empty().push(branch.trim());
+    let response = http().get(url).send().await.map_err(e)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!("GitHub could not find {repo} or branch {branch}."));
+    }
+    let result: serde_json::Value = response.error_for_status().map_err(e)?.json().await.map_err(e)?;
+    result["commit"]["sha"].as_str().filter(|sha| sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_owned).ok_or_else(|| "GitHub did not return a commit SHA.".into())
+}
+
+#[tauri::command]
+pub async fn manager_check_source(repository: String, branch: String) -> Result<String, String> {
+    branch_commit(&repository_path(&repository)?, &branch).await
+}
+
+#[tauri::command]
+pub fn manager_save_source(m: State<'_, Manager>, repository: String, branch: String) -> Result<(), String> {
+    let busy = m.busy.lock().unwrap();
+    if *busy {
+        return Err("Wait for the current update to finish.".into());
+    }
     let mut settings = load_settings();
-    let v = &rel.manifest.version;
+    if repository.trim().is_empty() && branch.trim().is_empty() {
+        settings.server_repository = None;
+        settings.server_branch = None;
+    } else {
+        repository_path(&repository)?;
+        if branch.trim().is_empty() {
+            return Err("Enter a branch name.".into());
+        }
+        settings.server_repository = Some(repository.trim().into());
+        settings.server_branch = Some(branch.trim().into());
+    }
+    save_settings(&settings)
+}
+
+async fn stage_branch(app: &AppHandle, repo: &str, commit: &str, staging: &Path) -> Result<(), String> {
+    let source = p("downloads/server-source");
+    let archive = p("downloads/server-source.zip");
+    if source.exists() {
+        fs::remove_dir_all(&source).map_err(e)?;
+    }
+    download(app, &format!("https://api.github.com/repos/{repo}/zipball/{commit}"),
+        &archive, None, "GitHub source").await?;
+    unzip(&archive, &source)?;
+    let root = fs::read_dir(&source).map_err(e)?.next().ok_or("Empty GitHub archive.")?.map_err(e)?.path();
+    let project = root.join("Griffin/Griffin.csproj");
+    if !project.is_file() {
+        return Err("Griffin/Griffin.csproj was not found in the selected branch.".into());
+    }
+    progress(app, "build", 0.0, "Building the selected server commit…");
+    let output_dir = staging.to_owned();
+    let build = tauri::async_runtime::spawn_blocking(move || {
+        hidden(&mut Command::new("dotnet")).current_dir(root).arg("publish").arg(project)
+            .args(["-c", "Release", "-r", "win-x64", "--self-contained", "true",
+                "-p:PublishSingleFile=false", "-p:ErrorOnDuplicatePublishOutputFiles=false", "-o"])
+            .arg(output_dir).output()
+    }).await.map_err(e)?.map_err(|err| format!("Could not start dotnet publish. Install the .NET SDK: {err}"))?;
+    if !build.status.success() {
+        return Err(format!("dotnet publish failed: {}{}", String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)));
+    }
+    fs::write(staging.join("griffin-version.txt"), commit).map_err(e)?;
+    let _ = fs::remove_file(archive);
+    let _ = fs::remove_dir_all(source);
+    Ok(())
+}
+
+async fn install_server(app: &AppHandle, m: &Manager, release: Option<&Release>, branch: Option<(&str, &str)>) -> Result<bool, String> {
+    let mut settings = load_settings();
+    let v = match branch {
+        Some((repo, sha)) => format!("{repo}@{sha}"),
+        None => release.ok_or("Missing server release.")?.manifest.version.clone(),
+    };
     if settings.server_version.as_deref() == Some(v.as_str())
         && p("server").join("current").join("Griffin.exe").exists()
     {
         return Ok(false);
     }
-    let asset = rel.manifest.assets.get(SERVER_ZIP).ok_or("Falta el servidor en la release.")?;
-    let url = rel.urls.get(SERVER_ZIP).ok_or("Falta el servidor en la release.")?;
-    let zip = p("downloads").join(SERVER_ZIP);
-    download(app, url, &zip, Some(&asset.sha256), "servidor").await?;
-
     let staging = p("server").join("staging");
-    let _ = fs::remove_dir_all(&staging);
-    unzip(&zip, &staging)?;
+    if staging.exists() {
+        fs::remove_dir_all(&staging).map_err(e)?;
+    }
+    if let Some((repo, sha)) = branch {
+        stage_branch(app, repo, sha, &staging).await?;
+    } else {
+        let rel = release.ok_or("Missing server release.")?;
+        let asset = rel.manifest.assets.get(SERVER_ZIP).ok_or("Falta el servidor en la release.")?;
+        let url = rel.urls.get(SERVER_ZIP).ok_or("Falta el servidor en la release.")?;
+        let zip = p("downloads").join(SERVER_ZIP);
+        download(app, url, &zip, Some(&asset.sha256), "servidor").await?;
+        unzip(&zip, &staging)?;
+        let _ = fs::remove_file(&zip);
+    }
     if !staging.join("Griffin.exe").exists() {
         return Err("El paquete del servidor no contiene Griffin.exe. No se cambió nada.".into());
     }
@@ -596,8 +695,7 @@ async fn install_server(app: &AppHandle, m: &Manager, rel: &Release) -> Result<b
     if prev_logs.exists() && !old_logs.exists() {
         let _ = fs::rename(&prev_logs, current.join("logs"));
     }
-    let _ = fs::remove_file(&zip);
-    settings.server_version = Some(v.clone());
+    let old_version = settings.server_version.replace(v.clone());
     save_settings(&settings)?;
 
     if was_running {
@@ -608,7 +706,7 @@ async fn install_server(app: &AppHandle, m: &Manager, rel: &Release) -> Result<b
             if previous.exists() {
                 let _ = fs::rename(&previous, &current);
             }
-            settings.server_version = None;
+            settings.server_version = old_version;
             let _ = save_settings(&settings);
             let _ = start_server_inner(app, m).await;
             return Err(format!("La versión {v} no arrancó ({err}); se volvió a la anterior."));
@@ -716,8 +814,23 @@ pub async fn update_all(app: &AppHandle, m: &Manager) -> Result<String, String> 
     }
     let result = async {
         progress(app, "check", 0.0, "Buscando actualizaciones…");
+        let settings = load_settings();
+        if let (Some(url), Some(branch)) = (settings.server_repository, settings.server_branch) {
+            let repo = repository_path(&url)?;
+            let commit = branch_commit(&repo, &branch).await?;
+            ensure_postgres_binaries(app).await?;
+            if !p("patcher/griffin_launcher.exe").exists() {
+                install_patcher_files(app, &latest_release().await?).await?;
+            }
+            let changed = install_server(app, m, None, Some((&repo, &commit))).await?;
+            return Ok(if changed {
+                format!("Installed {repo} ({branch}) at {commit}.")
+            } else {
+                format!("{repo} ({branch}) is up to date at {commit}.")
+            });
+        }
         let rel = latest_release().await?;
-        let server = install_server(app, m, &rel).await?;
+        let server = install_server(app, m, Some(&rel), None).await?;
         let patcher = install_patcher_files(app, &rel).await?;
         ensure_postgres_binaries(app).await?;
         let v = rel.manifest.version.clone();

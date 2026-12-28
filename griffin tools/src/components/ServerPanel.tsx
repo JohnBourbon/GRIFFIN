@@ -6,7 +6,7 @@ import {
 } from 'lucide-solid';
 import type { Language } from '../i18n';
 
-type Settings = { serverVersion?: string; patcherVersion?: string; gameDir?: string; autoUpdate: boolean; publicHost: string };
+type Settings = { serverRepository?: string; serverBranch?: string; serverVersion?: string; patcherVersion?: string; gameDir?: string; autoUpdate: boolean; publicHost: string };
 type Status = {
   appVersion: string; settings: Settings; installed: boolean; serverRunning: boolean; postgresRunning: boolean;
   busyPorts: number[]; dataDir: string; patcherInGame: boolean;
@@ -67,6 +67,11 @@ export default function ServerPanel(props: { language: Language; onStarted: () =
     const saved = typeof localStorage === 'undefined' ? null : localStorage.getItem('gm.address');
     return saved && !/^https:\/\/(127\.0\.0\.1|\[::1\]|localhost)(:\d+)?\/?$/i.test(saved.trim()) ? saved.trim() : null;
   };
+  const [repository, setRepository] = createSignal('');
+  const [branch, setBranch] = createSignal('');
+  const [latest, setLatest] = createSignal('');
+  let sourceLoaded = false;
+  const source = () => ({ repository: repository().trim(), branch: branch().trim() });
   const [gameDir, setGameDir] = createSignal('');
   let timer: number | undefined;
   let unlisten: (() => void) | undefined;
@@ -74,6 +79,11 @@ export default function ServerPanel(props: { language: Language; onStarted: () =
   async function refresh() {
     const s = await invoke<Status>('manager_status');
     setStatus(s);
+    if (!sourceLoaded) {
+      setRepository(s.settings.serverRepository ?? '');
+      setBranch(s.settings.serverBranch ?? '');
+      sourceLoaded = true;
+    }
     if (!host() || host() === '127.0.0.1') setHost(s.settings.publicHost);
     if (!gameDir() && s.settings.gameDir) setGameDir(s.settings.gameDir);
     setLog(await invoke<string>('manager_log_tail', { lines: 120 }));
@@ -138,6 +148,29 @@ export default function ServerPanel(props: { language: Language; onStarted: () =
               <button class="danger-button" disabled={working()} onClick={() => void run(() => invoke('manager_stop'), t('stopped'))}><Square size={14}/> {t('stop')}</button>
             </Show>
             <button class="quiet-button" disabled={working()} onClick={() => void run(() => invoke<string>('manager_update'))}><RefreshCw size={14}/> {t('update')}</button>
+          </div>
+        </div>
+        <div class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+          <label class="card-caption">
+            GitHub repository URL
+            <input class="input-field mt-1 w-full" value={repository()} disabled={working()}
+              placeholder="https://github.com/owner/GRIFFIN.git"
+              onInput={(e) => { setRepository(e.currentTarget.value); setLatest(''); }}/>
+          </label>
+          <label class="card-caption">
+            GitHub branch
+            <input class="input-field mt-1 w-full" value={branch()} disabled={working()}
+              onInput={(e) => { setBranch(e.currentTarget.value); setLatest(''); }}/>
+          </label>
+          <div class="flex flex-wrap items-center gap-2 md:col-span-2">
+            <button class="secondary-button" disabled={working() || !status()}
+              onClick={() => void run(() => invoke('manager_save_source', source()), t('saved'))}>{t('save')}</button>
+            <button class="quiet-button" disabled={working() || !repository().trim() || !branch().trim()}
+              onClick={() => void run(async () => {
+                setLatest('');
+                setLatest(await invoke<string>('manager_check_source', source()));
+              })}>Check branch</button>
+            <Show when={latest()}><code class="break-all text-xs">{latest()}</code></Show>
           </div>
         </div>
         <Show when={prog()}>

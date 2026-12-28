@@ -424,6 +424,8 @@ pub fn run() {
             load_saved_gm_token,
             manager::manager_status,
             manager::manager_update,
+            manager::manager_check_source,
+            manager::manager_save_source,
             manager::manager_start,
             manager::manager_stop,
             manager::manager_set_settings,
